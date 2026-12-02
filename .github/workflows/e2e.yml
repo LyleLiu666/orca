@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - arm: editor
-            ref: 1d046ee7067138b0a864617a1529a358cf993e0d
+            ref: be565b2b1dd752de54aee0bd7ba1c3fdd1feb379
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
     steps:
