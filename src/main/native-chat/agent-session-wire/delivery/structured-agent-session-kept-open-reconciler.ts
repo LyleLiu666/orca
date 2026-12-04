@@ -66,7 +66,10 @@ export class StructuredAgentSessionKeptOpens {
       if (!record) {
         return 'gone'
       }
-      const verdict = await providerRelayRunLiveness(record, { fresh: true })
+      const verdict = await providerRelayRunLiveness(record, {
+        fresh: true,
+        traceDaemonReply: true
+      })
       if (verdict === 'gone') {
         await this.settleNow(chatKey)
       } else if (verdict === 'kept') {

@@ -1,4 +1,5 @@
 import type { DaemonClient } from '../daemon/transport/client/daemon-client'
+import { startSpan } from '../observability/tracer'
 import { withTimeout } from '../../shared/concurrency/promise-timeout-fallback'
 import { LOCAL_EXECUTION_HOST_ID } from '../../shared/execution-host/execution-host'
 import {
@@ -60,7 +61,7 @@ const CONNECT_WAIT_MS = 1_000
  */
 export async function providerRelayRunLiveness(
   record: ProviderRelayRunRecord,
-  options: { waitMs?: number; fresh?: boolean; observe?: boolean } = {}
+  options: { waitMs?: number; fresh?: boolean; observe?: boolean; traceDaemonReply?: boolean } = {}
 ): Promise<ProviderRelayRunLiveness> {
   const waitMs = options.waitMs ?? DEFAULT_WAIT_MS
   const fresh = options.fresh === true
@@ -70,7 +71,7 @@ export async function providerRelayRunLiveness(
   const ask = beginProviderRelayRunAsk(record.sessionId)
   let verdict: ProviderRelayRunLiveness | null = null
   try {
-    verdict = await decide(record, waitMs, fresh, ask)
+    verdict = await decide(record, waitMs, fresh, ask, options.traceDaemonReply === true)
     return verdict
   } finally {
     noteProviderRelayRunVerdict(record.sessionId, ask, verdict)
@@ -82,7 +83,8 @@ async function decide(
   waitMs: number,
   fresh: boolean,
   /** The ask's number; null observes only. */
-  ask: number | null
+  ask: number | null,
+  traceDaemonReply = false
 ): Promise<ProviderRelayRunLiveness> {
   const forget = (): void => {
     if (ask !== null && providerRelayRunAskCurrent(record.sessionId, ask)) {
@@ -106,8 +108,27 @@ async function decide(
         null
       )
     : null
+  const info = listing?.get(placement.relayId)
+  if (traceDaemonReply) {
+    const reply = !client
+      ? 'daemon-unavailable'
+      : !listing
+        ? 'list-unavailable'
+        : info
+          ? 'relay-listed'
+          : 'relay-absent'
+    startSpan('agentSession.providerRelayLaunchReply', {
+      attributes: {
+        sessionId: record.sessionId,
+        listing: reply,
+        ...(info && {
+          rootExitReported: info.exit !== null,
+          treeCloseUnproven: info.treeCloseUnproven === true
+        })
+      }
+    }).end()
+  }
   if (client && listing) {
-    const info = listing.get(placement.relayId)
     if (
       info &&
       keptProviderRelayOutstanding(info) &&
