@@ -117,6 +117,67 @@ describe('targeted provider relay liveness lookup', () => {
     vi.restoreAllMocks()
   })
 
+  it('keeps concurrent recovery evidence scoped to each saved run without weakening the guard', async () => {
+    const instance = 'original-live-daemon'
+    const read = Promise.withResolvers<ProviderRelayListResult>()
+    const requested = Promise.withResolvers<void>()
+    const client = makeFakeClient({
+      instance,
+      startedAtMs: 1,
+      onRelayList: () => {
+        requested.resolve()
+        return read.promise
+      }
+    })
+    const { relays } = await loadFreshModules(client)
+    const { captureProviderRelayLaunchCheck } = await import('./provider-relay-run-liveness')
+    const identityProbe =
+      await import('../runtime/agent-session/ownership/agent-session-process-identity-probe')
+    vi.spyOn(identityProbe, 'probeAgentSessionProcessIdentity').mockImplementation(
+      async ({ identity }) =>
+        identity.pid === 101
+          ? { outcome: 'pid-absent' }
+          : { outcome: 'indeterminate', reason: 'process creation time unavailable' }
+    )
+
+    const held = makeRecord('held-chat', instance, 'held-relay', 1)
+    const rebooted = makeRecord('rebooted-chat', 'old-daemon-is-gone', 'old-relay', 1)
+    rebooted.lastRunPlacement.daemon.pid = 101
+    rebooted.lastRunPlacement.agent.pid = 202
+    const heldCheck = captureProviderRelayLaunchCheck(held.sessionId)
+    const rebootedCheck = captureProviderRelayLaunchCheck(rebooted.sessionId)
+
+    const heldVerdict = heldCheck.run(() => relays.providerRelayRunLiveness(held, { fresh: true }))
+    await requested.promise
+    await expect(
+      rebootedCheck.run(() => relays.providerRelayRunLiveness(rebooted, { fresh: true }))
+    ).resolves.toBe('unknown')
+    read.resolve({
+      daemonInstance: instance,
+      relays: [
+        makeRelay(held.lastRunPlacement.relayId, held.sessionId, {
+          exit: { code: 0, signal: null },
+          treeCloseUnproven: true
+        })
+      ],
+      listsChats: true,
+      closesFinishedRelays: true
+    })
+    await expect(heldVerdict).resolves.toBe('kept')
+    expect(rebootedCheck.result()).toEqual({
+      relayReply: 'daemon-unavailable',
+      daemonProbe: 'pid-absent',
+      agentProbe: 'indeterminate'
+    })
+    expect(heldCheck.result()).toEqual({
+      relayReply: 'relay-listed',
+      daemonProbe: 'skipped',
+      agentProbe: 'skipped',
+      rootExitReported: true,
+      treeCloseUnproven: true
+    })
+  })
+
   it('sends targeted relayIds, settles absent same-start relays, rejects mismatched daemonInstance, recovers from lost replies, and reuses in-flight/fresh full listings', async () => {
     const startedAtMs = (await readProcessStartTimeMs(process.pid)) ?? 1
     const instance = 'daemon-targeted-1'

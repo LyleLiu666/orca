@@ -37,6 +37,8 @@ import type { StructuredAgentRegistry } from '../providers/structured-agent-regi
 import type { StructuredAgentSessionEventSink } from '../journal-ingress/structured-agent-session-event-sink'
 import { resolveAgentSessionReplayOutcome } from '../operations/structured-agent-session-replay-outcome'
 import { captureAttachedHydration } from './structured-agent-session-attach-hydration'
+import { keptProviderRelayUnreachableWithin } from '../../../provider-relay/provider-relay-kept-rebind'
+import { captureProviderRelayLaunchCheck } from '../../../provider-relay/provider-relay-run-liveness'
 import { acquireOwner } from './structured-agent-session-acquisition'
 import {
   importAdoptedTranscript,
@@ -159,6 +161,7 @@ export async function performAttach(
     let reservedRecord: AgentSessionRecord | null = null
     let unsupportedReservationSettlementAttempted = false
     let replayed = false
+    const relayLaunchCheck = captureProviderRelayLaunchCheck(sessionId)
     try {
       const reserved = await withAgentSessionCreatePhase('reserve_owner', input.recordPhase, () =>
         lock.commit(() =>
@@ -211,7 +214,7 @@ export async function performAttach(
         owner = 'none'
       } else {
         const acquired = await withAgentSessionCreatePhase('acquire_owner', input.recordPhase, () =>
-          acquireOwner(input, record)
+          relayLaunchCheck.run(() => acquireOwner(input, record))
         )
         record = acquired.record
         acquisitionGeneration = acquired.acquisitionGeneration
@@ -222,6 +225,9 @@ export async function performAttach(
         owner = 'acquired'
       }
     } catch (error) {
+      const relayCheck = keptProviderRelayUnreachableWithin(error)
+        ? relayLaunchCheck.result()
+        : null
       const wording = {
         record: reservedRecord ?? store.getRecord(sessionId),
         newSession: !params.providerHandle
@@ -248,11 +254,12 @@ export async function performAttach(
       input.onAcquisitionFailed?.(error)
       const failed = failedAcquisitionRefusal(error, wording)
       const thrown = failed ? error : preSpawnFailureInWords(error, wording)
-      if (failed || thrown !== error) {
+      if (failed || thrown !== error || relayCheck) {
         input.logger.warn('starting the provider failed', {
           scope: 'provider-start',
           sessionId,
-          error
+          error,
+          ...(relayCheck && { relayCheck })
         })
       }
       return (

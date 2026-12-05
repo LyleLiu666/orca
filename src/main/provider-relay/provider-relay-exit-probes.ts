@@ -2,13 +2,36 @@ import type { AgentSessionProcessIdentity } from '../../shared/agent-session/lif
 import { probeAgentSessionProcessIdentity } from '../runtime/agent-session/ownership/agent-session-process-identity-probe'
 import { readEchoedAgentSessionSpawnToken } from '../runtime/agent-session/ownership/agent-session-spawn-token-readback'
 
-/** Exit proof for a relayed run's daemon or agent: pid gone or replaced; anything else is unproven. */
-export async function provenGone(identity: AgentSessionProcessIdentity, readToken: boolean) {
-  const probe = await probeAgentSessionProcessIdentity({
+export async function probeRelayProcessIdentity(
+  identity: AgentSessionProcessIdentity,
+  readToken: boolean
+) {
+  return probeAgentSessionProcessIdentity({
     identity,
     deps: readToken ? { readEchoedSpawnToken: readEchoedAgentSessionSpawnToken } : {}
-  }).catch(() => null)
-  return probe?.outcome === 'pid-absent' || probe?.outcome === 'identity-mismatch'
+  }).then(
+    ({ outcome }) => outcome,
+    () => 'probe-error' as const
+  )
+}
+
+export type RelayProcessProbeOutcome = Awaited<ReturnType<typeof probeRelayProcessIdentity>>
+export type RelayAgentProbeOutcome =
+  | RelayProcessProbeOutcome
+  | 'cached-exit-proof'
+  | 'skipped'
+  | 'timed-out'
+  | 'cancelled'
+
+/** Only a missing or replaced PID proves exit, including an earlier retained proof. */
+export function relayProcessGone(outcome: RelayAgentProbeOutcome): boolean {
+  return (
+    outcome === 'pid-absent' || outcome === 'identity-mismatch' || outcome === 'cached-exit-proof'
+  )
+}
+
+export async function provenGone(identity: AgentSessionProcessIdentity, readToken: boolean) {
+  return relayProcessGone(await probeRelayProcessIdentity(identity, readToken))
 }
 
 /**
@@ -30,7 +53,7 @@ type AgentProbe = {
   /** Chats whose current run needs this agent's answer. */
   chats: Set<string>
   /** Each caller still waiting, with the chat it asks for (null: an observe-only ask). */
-  waiters: Map<(gone: boolean) => void, string | null>
+  waiters: Map<(outcome: RelayAgentProbeOutcome) => void, string | null>
 }
 let agentProbesRunning = 0
 /** Probes queued or running, by agent. The queue (at most 256) and the overflow behind it keep
@@ -88,18 +111,18 @@ function admitNextAgentProbe(): void {
 }
 
 async function runAgentProbe(probe: AgentProbe): Promise<void> {
-  const gone = await provenGone(probe.agent, true)
+  const outcome = await probeRelayProcessIdentity(probe.agent, true)
   agentProbes.delete(probe.key)
   probe.state = 'dropped'
   agentProbesRunning -= 1
   for (const chatKey of probe.chats) {
     unindex(chatKey, probe.key)
   }
-  if (gone && probe.waiters.size === 0 && probe.chats.size > 0) {
+  if (relayProcessGone(outcome) && probe.waiters.size === 0 && probe.chats.size > 0) {
     keepAgentExit(probe.key)
   }
   for (const waiter of probe.waiters.keys()) {
-    waiter(gone)
+    waiter(outcome)
   }
   admitNextAgentProbe()
 }
@@ -128,7 +151,7 @@ export function cancelProviderRelayExitProbes(chatKey: string): void {
     for (const [waiter, asker] of probe.waiters) {
       if (asker === chatKey) {
         probe.waiters.delete(waiter)
-        waiter(false)
+        waiter(probe.state === 'running' ? 'cancelled' : 'skipped')
       }
     }
     dropIfUnneeded(probe)
@@ -158,17 +181,17 @@ function takeAgentExit(key: string): boolean {
  * `asker`: the run asking and whether its ask is still current, checked right before it registers
  * (null for an observe-only ask, which waits but holds no interest).
  */
-export function agentProvenGone(
+export function probeRelayAgent(
   asker: { chatKey: string; current: () => boolean } | null,
   agent: AgentSessionProcessIdentity,
   deadlineMs: number
-): Promise<boolean> {
+): Promise<RelayAgentProbeOutcome> {
   const key = `${agent.hostId}:${agent.pid}:${agent.processStartTimeMs}:${agent.spawnToken}`
   if (takeAgentExit(key)) {
-    return Promise.resolve(true)
+    return Promise.resolve('cached-exit-proof')
   }
   if (asker && !asker.current()) {
-    return Promise.resolve(false)
+    return Promise.resolve('skipped')
   }
   let probe = agentProbes.get(key) ?? overflow.get(key)
   if (!probe) {
@@ -183,15 +206,15 @@ export function agentProvenGone(
     probesByChat.set(chatKey, keys)
   }
   const joined = probe
-  return new Promise<boolean>((resolve) => {
-    const waiter = (gone: boolean): void => {
+  return new Promise<RelayAgentProbeOutcome>((resolve) => {
+    const waiter = (outcome: RelayAgentProbeOutcome): void => {
       clearTimeout(timer)
-      resolve(gone)
+      resolve(outcome)
     }
     const timer = setTimeout(() => {
       joined.waiters.delete(waiter)
       dropIfUnneeded(joined)
-      resolve(false)
+      resolve(joined.state === 'running' ? 'timed-out' : 'skipped')
     }, deadlineMs)
     timer.unref?.()
     joined.waiters.set(waiter, chatKey)

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { DaemonClient } from '../daemon/transport/client/daemon-client'
 import { withTimeout } from '../../shared/concurrency/promise-timeout-fallback'
 import { LOCAL_EXECUTION_HOST_ID } from '../../shared/execution-host/execution-host'
@@ -28,7 +29,13 @@ import {
 } from './provider-relay-shared-agents'
 import { providerRelayRoute } from './provider-relay-route'
 import { watchProviderRelayClient } from './provider-relay-instance-signals'
-import { agentProvenGone, provenGone } from './provider-relay-exit-probes'
+import {
+  probeRelayAgent,
+  probeRelayProcessIdentity,
+  relayProcessGone,
+  type RelayAgentProbeOutcome,
+  type RelayProcessProbeOutcome
+} from './provider-relay-exit-probes'
 import { noteKeptProviderRelayUnderNewerOrca } from './provider-relay-kept-rebind'
 import {
   isNewerDaemonRelayClient,
@@ -38,6 +45,42 @@ import { providerRelayRequirementsMet } from '../daemon/protocol/daemon-provider
 
 /** `kept`: its daemon start holds it. `gone`: proven ended. `unknown`: its daemon can't say yet. */
 export type ProviderRelayRunLiveness = 'kept' | 'gone' | 'unknown'
+
+type ProviderRelayLaunchCheck = {
+  relayReply:
+    | 'daemon-unavailable'
+    | 'list-unavailable'
+    | 'relay-absent'
+    | 'relay-listed'
+    | 'skipped'
+  daemonProbe: RelayProcessProbeOutcome | 'skipped'
+  agentProbe: RelayAgentProbeOutcome
+  rootExitReported?: boolean
+  treeCloseUnproven?: boolean
+}
+
+const launchCheck = new AsyncLocalStorage<{
+  sessionId: string
+  capture: (check: ProviderRelayLaunchCheck) => void
+}>()
+
+export function captureProviderRelayLaunchCheck(sessionId: string) {
+  let check: ProviderRelayLaunchCheck = {
+    relayReply: 'skipped',
+    daemonProbe: 'skipped',
+    agentProbe: 'skipped'
+  }
+  const scope = {
+    sessionId,
+    capture: (value: ProviderRelayLaunchCheck) => {
+      check = value
+    }
+  }
+  return {
+    run: <T>(launch: () => Promise<T>) => launchCheck.run(scope, launch),
+    result: () => check
+  }
+}
 
 export type ProviderRelayRunRecord = {
   sessionId: string
@@ -98,6 +141,8 @@ async function decide(
     forget()
     return 'gone'
   }
+  const scope = ask === null ? undefined : launchCheck.getStore()
+  const capture = scope?.sessionId === record.sessionId ? scope.capture : undefined
   retainProviderRelay(placement.daemon.instance, placement.relayId)
   const client = await instanceClient(route.all, placement.daemon.instance, waitMs)
   const listed = client
@@ -115,6 +160,15 @@ async function decide(
     : null
   if (client && listed) {
     const { info, reportsOutputEnded } = listed
+    capture?.({
+      relayReply: info ? 'relay-listed' : 'relay-absent',
+      daemonProbe: 'skipped',
+      agentProbe: 'skipped',
+      ...(info && {
+        rootExitReported: info.exit !== null,
+        treeCloseUnproven: info.treeCloseUnproven === true
+      })
+    })
     if (
       info &&
       keptProviderRelayOutstanding(info) &&
@@ -149,18 +203,25 @@ async function decide(
   }
   // Its daemon start can't answer: only both processes proven gone end the run. A daemon can lose
   // its endpoint and keep its agents, and a supervised agent may outlive its daemon for a grace.
-  if (
-    await processesProvenGone(
-      ask === null
-        ? null
-        : {
-            chatKey: record.sessionId,
-            current: () => providerRelayRunAskAwaitsProof(record.sessionId, ask)
-          },
-      placement,
-      waitMs
-    )
-  ) {
+  const daemonProbe = await probeRelayDaemon(placement.daemon, placement.agent.hostId)
+  const agentProbe = relayProcessGone(daemonProbe)
+    ? await probeRelayAgent(
+        ask === null
+          ? null
+          : {
+              chatKey: record.sessionId,
+              current: () => providerRelayRunAskAwaitsProof(record.sessionId, ask)
+            },
+        placement.agent,
+        waitMs
+      )
+    : 'skipped'
+  capture?.({
+    relayReply: client ? 'list-unavailable' : 'daemon-unavailable',
+    daemonProbe,
+    agentProbe
+  })
+  if (relayProcessGone(agentProbe)) {
     settleProviderRelay(placement.daemon.instance, placement.relayId)
     forget()
     return 'gone'
@@ -229,14 +290,17 @@ async function instanceClient(
 
 /** One daemon start's proof, shared by every chat asking within 2 s; bounded by daemon starts. */
 const DAEMON_PROOF_FRESH_MS = 2_000
-const daemonProofs = new Map<string, { at: number; gone: Promise<boolean> }>()
+const daemonProofs = new Map<string, { at: number; outcome: Promise<RelayProcessProbeOutcome> }>()
 
-function daemonProvenGone(daemon: AgentSessionRunDaemon, hostId: string): Promise<boolean> {
+function probeRelayDaemon(
+  daemon: AgentSessionRunDaemon,
+  hostId: string
+): Promise<RelayProcessProbeOutcome> {
   const cached = daemonProofs.get(daemon.instance)
   if (cached && Date.now() - cached.at < DAEMON_PROOF_FRESH_MS) {
-    return cached.gone
+    return cached.outcome
   }
-  const gone = provenGone(
+  const outcome = probeRelayProcessIdentity(
     { hostId, pid: daemon.pid, processStartTimeMs: Math.round(daemon.startedAtMs), spawnToken: '' },
     false
   )
@@ -245,18 +309,8 @@ function daemonProvenGone(daemon: AgentSessionRunDaemon, hostId: string): Promis
       daemonProofs.delete(key)
     }
   }
-  daemonProofs.set(daemon.instance, { at: Date.now(), gone })
-  return gone
-}
-
-async function processesProvenGone(
-  asker: Parameters<typeof agentProvenGone>[0],
-  placement: Extract<AgentSessionRunPlacement, { kind: 'relayed' }>,
-  deadlineMs: number
-): Promise<boolean> {
-  const { daemon, agent } = placement
-  // A live daemon decides alone; its agent is only probed once the daemon is proven gone.
-  return (await daemonProvenGone(daemon, agent.hostId)) && agentProvenGone(asker, agent, deadlineMs)
+  daemonProofs.set(daemon.instance, { at: Date.now(), outcome })
+  return outcome
 }
 
 /**
